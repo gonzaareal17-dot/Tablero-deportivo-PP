@@ -1,136 +1,94 @@
-#include <LedControl.h>
-#include <TM1637Display.h>
+#include <Adafruit_NeoPixel.h>
+#include <SPI.h>
+#include <RF24.h>
 
-// Conexiones MAX7219 basadas en tu esquema: DIN=11, CLK=13, LOAD=12
-LedControl lc = LedControl(11,13,12,1);
+RF24 radio(9, 10);
 
-//---------------- MARCADOR ----------------
-const int MAS_LOCAL   = 2;
-const int MENOS_LOCAL = 3;
-const int MAS_VIS     = 4;
-const int MENOS_VIS   = 5;
+const byte direccion[6] = "00001"; 
 
-int local = 0;
-int visitante = 0;
+struct DatosTablero {
+  int local;
+  int visitante;
+  int periodos;
+  int minutos;
+  int segundos;
+};
 
-bool estadoML_ant  = HIGH;
-bool estadoMEL_ant = HIGH;
-bool estadoMV_ant  = HIGH;
-bool estadoMEV_ant = HIGH;
+DatosTablero datosRecibidos;
 
-//---------------- TM1637 ----------------
-// Conexiones TM1637 basadas en tu esquema: CLK=7, DIO=6
-#define CLK 7
-#define DIO 6
+#define NUMPIXELS 248
+#define PINLED 3
 
-TM1637Display display(CLK, DIO);
-
-unsigned long tiempoAnterior = 0;
-int minutos = 0;
-int segundos = 0;
-
-// Variable para actualizar el display solo cuando el tiempo cambie
-int ultimoValorMostrado = -1; 
-
-//-----------------------------------------
-
-void mostrarMarcador()
-{
-    lc.setDigit(0, 0, local / 10, false);
-    lc.setDigit(0, 1, local % 10, false);
-    lc.setDigit(0, 2, visitante / 10, false);
-    lc.setDigit(0, 3, visitante % 10, false);
+Adafruit_NeoPixel Pixel = Adafruit_NeoPixel(NUMPIXELS, PINLED, NEO_GRB + NEO_KHZ800);
+// usamos la misma secuencia de tpm2024 "sieteseg" con algunas modificaciones, nosotros trabajamos con los datos, no con los pulsos
+int sieteseg(byte numero, int contadordeleds, byte ledsxseg, byte r, byte g, byte b) {
+  byte digito[10] = {
+    0b01111110, 0b01000010, 0b10110110, 0b11100110,
+    0b11001010, 0b11101100, 0b11111100, 0b01000110,
+    0b11111110, 0b11001110
+  };
+// recorrido que realiza, para identificar cuando termina un segmento y un digito (establecerlo apagado o encendido dependiendo "digito")
+  for (byte segmento = 1; segmento < 8; segmento++) {
+    bool encendido = bitRead(digito[numero], segmento);
+    for (byte i = 0; i < ledsxseg; i++) {
+      if (encendido) {
+        Pixel.setPixelColor(contadordeleds, Pixel.Color(r, g, b));
+      } else {
+        Pixel.setPixelColor(contadordeleds, Pixel.Color(0, 0, 0));
+      }
+      contadordeleds++;
+    }
+  }
+  return contadordeleds;
 }
 
-void mostrarTiempo()
-{
-    int valor = minutos * 100 + segundos;
-    
-    // Solo enviamos datos al TM1637 si el tiempo realmente cambió.
-    // Esto evita que Proteus se sature y se apaguen los displays.
-    if (valor != ultimoValorMostrado) 
-    {
-        display.showNumberDecEx(valor, 0b01000000, true);
-        ultimoValorMostrado = valor;
-    }
+void MOSTRARTABLERO() {
+  Pixel.clear();
+// desarmamos los datos en unidades y decenas para mostrarlos por digitos, esto se hace porque disponemos de las tiras en serie
+  int dec_M = datosRecibidos.minutos / 10;
+  int uni_M = datosRecibidos.minutos % 10;
+  int dec_S = datosRecibidos.segundos / 10;
+  int uni_S = datosRecibidos.segundos % 10;
+
+  int dec_L = datosRecibidos.local / 10;
+  int uni_L = datosRecibidos.local % 10;
+  int dec_V = datosRecibidos.visitante / 10;
+  int uni_V = datosRecibidos.visitante % 10;
+// seleccion del color y la cantidad de leds que contiene cada digito
+  sieteseg(dec_V, 0,   4, 0, 0, 255); 
+  sieteseg(uni_V, 28,  4, 0, 0, 255); 
+  sieteseg(datosRecibidos.periodos, 56, 3, 0, 0, 255); 
+  sieteseg(uni_L, 77,  4, 0, 0, 255); 
+  sieteseg(dec_L, 105, 4, 0, 0, 255); 
+  sieteseg(uni_S, 133, 4, 0, 0, 255); 
+  sieteseg(dec_S, 161, 4, 0, 0, 255); 
+
+  Pixel.setPixelColor(189, Pixel.Color(0, 0, 255));
+  Pixel.setPixelColor(190, Pixel.Color(0, 0, 255));
+
+  sieteseg(uni_M, 191, 4, 0, 0, 255); 
+  sieteseg(dec_M, 219, 4, 0, 0, 255); 
+
+  Pixel.show();
 }
 
-void setup()
-{
-    // Configuración de botones con Pull-Up interno
-    pinMode(MAS_LOCAL, INPUT_PULLUP);
-    pinMode(MENOS_LOCAL, INPUT_PULLUP);
-    pinMode(MAS_VIS, INPUT_PULLUP);
-    pinMode(MENOS_VIS, INPUT_PULLUP);
+void setup() {
+  Pixel.begin();
+  Pixel.setBrightness(100);
+  Pixel.clear();
+  Pixel.show();
 
-    // Inicialización del MAX7219 (Marcador)
-    lc.shutdown(0, false);
-    lc.setIntensity(0, 8);
-    lc.clearDisplay(0);
-
-    // Inicialización del TM1637 (Reloj)
-    display.setBrightness(7);
-
-    // Forzar el encendido inicial de las pantallas
-    mostrarMarcador();
-    mostrarTiempo();
+  if (radio.begin()) {
+    radio.setAutoAck(false); 
+    radio.openReadingPipe(1, direccion);
+    radio.setPALevel(RF24_PA_LOW); 
+    radio.startListening();
+  }
 }
 
-void loop()
-{
-    //---------------- MARCADOR ----------------
-    bool ML  = digitalRead(MAS_LOCAL);
-    bool MEL = digitalRead(MENOS_LOCAL);
-    bool MV  = digitalRead(MAS_VIS);
-    bool MEV = digitalRead(MENOS_VIS);
-
-    if (estadoML_ant == HIGH && ML == LOW)
-    {
-        if (local < 99) local++;
-        mostrarMarcador();
-    }
-
-    if (estadoMEL_ant == HIGH && MEL == LOW)
-    {
-        if (local > 0) local--;
-        mostrarMarcador();
-    }
-
-    if (estadoMV_ant == HIGH && MV == LOW)
-    {
-        if (visitante < 99) visitante++;
-        mostrarMarcador();
-    }
-
-    if (estadoMEV_ant == HIGH && MEV == LOW)
-    {
-        if (visitante > 0) visitante--;
-        mostrarMarcador();
-    }
-
-    estadoML_ant  = ML;
-    estadoMEL_ant = MEL;
-    estadoMV_ant  = MV;
-    estadoMEV_ant = MEV;
-
-    //---------------- TEMPORIZADOR ASCENDENTE ----------------
-    if (minutos < 45)
-    {
-        if (millis() - tiempoAnterior >= 1000)
-        {
-            tiempoAnterior = millis();
-            segundos++;
-
-            if (segundos == 60)
-            {
-                segundos = 0;
-                minutos++;
-            }
-
-            mostrarTiempo();
-        }
-    }
-
-    // Pequeño delay para estabilizar las lecturas de los botones y la simulación
-    delay(10); 
+void loop() {
+  if (radio.available()) {
+    radio.read(&datosRecibidos, sizeof(datosRecibidos));
+    MOSTRARTABLERO();
+  }
 }
